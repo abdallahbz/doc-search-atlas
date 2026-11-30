@@ -1,6 +1,6 @@
 import json
-import re
 import os
+import re
 import unicodedata
 import uuid
 from collections import defaultdict
@@ -15,13 +15,12 @@ from sklearn.metrics.pairwise import cosine_similarity
 
 
 def clean_text(text: str) -> str:
-    # Normalize unicode (fix weird encoding)
     text = unicodedata.normalize("NFKC", text)
-    # Remove HTML leftovers
     text = re.sub(r"<[^>]+>", " ", text)
-    # Remove non-printable chars
-    text = re.sub(r"[^\x20-\x7E\n]", " ", text)
-    # Normalize whitespace
+    text = "".join(
+        char if char in "\n\t" or unicodedata.category(char) != "Cc" else " "
+        for char in text
+    )
     text = re.sub(r"\s+", " ", text)
     return text.strip()
 
@@ -42,9 +41,6 @@ def chunk_text(text: str, chunk_size=200, overlap=50):
     return chunks
 
 
-MIN_SCORE = 0.3
-
-
 class SearchEngine:
     def __init__(self, collection_name: str):
         self.client = QdrantClient(url=os.getenv("QDRANT_URL", "http://localhost:6333"))
@@ -52,6 +48,7 @@ class SearchEngine:
 
         self.__model = SentenceTransformer("all-MiniLM-L6-v2")
         self.__vectorizer = TfidfVectorizer(stop_words="english")
+        self.__tfidf_matrix = None
 
         # Ensure collection exists
         if not self.client.collection_exists(self.__collection_name):
@@ -95,9 +92,21 @@ class SearchEngine:
 
     def __build_tfidf_index(self):
         texts = [doc.text for doc in self.__data]
+        self.__vectorizer = TfidfVectorizer(stop_words="english")
+        self.__tfidf_matrix = None
+        if not texts:
+            return
 
-        if texts:
-            self.__vectorizer.fit(texts)
+        try:
+            self.__tfidf_matrix = self.__vectorizer.fit_transform(texts)
+        except ValueError:
+            # Keep indexing usable for corpora made entirely of stop words.
+            self.__vectorizer = TfidfVectorizer()
+            try:
+                self.__tfidf_matrix = self.__vectorizer.fit_transform(texts)
+            except ValueError:
+                # Punctuation-only chunks have no terms for TF-IDF.
+                self.__tfidf_matrix = None
 
     def clear_collection(self):
         if self.client.collection_exists(self.__collection_name):
@@ -109,38 +118,42 @@ class SearchEngine:
         self.__data = []
         self.__build_tfidf_index()
 
-    def insert_data(self, payload: Document):
-        parent_id = payload.id
-
+    def insert_data(self, payload: Document) -> int:
         cleaned = normalize_text(clean_text(payload.text))
+        if not cleaned:
+            raise ValueError("The document contains no extractable text to index")
+
+        parent_id = payload.parent_id or payload.id
         chunks = chunk_text(cleaned)
-
-        for i, chunk in enumerate(chunks):
-            if len(chunk.split()) < 20:
-                continue
-
+        docs = []
+        points = []
+        for chunk_index, chunk in enumerate(chunks):
             chunk_id = str(uuid.uuid4())
             embedding = self.__model.encode(chunk).tolist()
-
             doc = Document(
                 id=chunk_id,
                 title=payload.title,
                 text=chunk,
                 url=payload.url,
                 parent_id=parent_id,
+                chunk_index=chunk_index,
+            )
+            docs.append(doc)
+            points.append(
+                PointStruct(id=chunk_id, vector=embedding, payload=doc.__dict__)
             )
 
-            self.__data.append(doc)
+        if not points:
+            raise ValueError("The document did not produce any indexable chunks")
 
-            self.client.upsert(
-                collection_name=self.__collection_name,
-                wait=True,
-                points=[
-                    PointStruct(id=chunk_id, vector=embedding, payload=doc.__dict__)
-                ],
-            )
-
+        self.client.upsert(
+            collection_name=self.__collection_name,
+            wait=True,
+            points=points,
+        )
+        self.__data.extend(docs)
         self.__build_tfidf_index()
+        return len(docs)
 
     # Semantic search (Qdrant)
     def __semantic_search(self, query_vector: list[float], limit: int = 10):
@@ -163,34 +176,46 @@ class SearchEngine:
     def search(
         self, query: str, alpha: float = 0.7, semantic_limit: int = 10
     ) -> list[SearchResult]:
-        # Semantic search (Qdrant)
-        query_vector = self.__model.encode(query).tolist()
-        semantic_results = self.__semantic_search(query_vector, semantic_limit)
-
-        if not semantic_results:
+        query = query.strip()
+        if not query or not self.__data:
             return []
-        # Extract chunk documents
-        documents: list[Document] = [r["document"] for r in semantic_results]
 
-        # TF-IDF scoring (on chunks)
-        tfidf_matrix = self.__vectorizer.transform([doc.text for doc in documents])
-        query_matrix = self.__vectorizer.transform([query])
+        # Retrieve a broader semantic candidate set, then include lexical
+        # candidates from the full corpus so keyword-only ranking can find them.
+        query_vector = self.__model.encode(query).tolist()
+        candidate_limit = min(max(semantic_limit * 5, 50), len(self.__data))
+        semantic_results = self.__semantic_search(query_vector, candidate_limit)
+        semantic_by_id = {
+            result["document"].id: float(result["score"]) for result in semantic_results
+        }
 
-        syntax_scores = cosine_similarity(query_matrix, tfidf_matrix)[0]
-        semantic_scores = np.array(
-            [r["score"] for r in semantic_results], dtype=np.float64
-        )
+        if self.__tfidf_matrix is not None:
+            query_matrix = self.__vectorizer.transform([query])
+            syntax_scores = cosine_similarity(query_matrix, self.__tfidf_matrix).ravel()
+        else:
+            syntax_scores = np.zeros(len(self.__data), dtype=np.float64)
 
-        # Hybrid score
-        total_scores = alpha * semantic_scores + (1 - alpha) * syntax_scores
+        lexical_limit = min(max(semantic_limit * 5, 50), len(self.__data))
+        lexical_candidates = set(np.argsort(syntax_scores)[-lexical_limit:].tolist())
+        semantic_candidates = {
+            index for index, doc in enumerate(self.__data) if doc.id in semantic_by_id
+        }
+        candidate_indices = semantic_candidates | lexical_candidates
 
         # Group chunks by parent document
         grouped = defaultdict(list)
-        for i, doc in enumerate(documents):
-            score = float(total_scores[i])
-            if score <= MIN_SCORE:
+        for index in candidate_indices:
+            doc = self.__data[index]
+            semantic_score = semantic_by_id.get(doc.id, 0.0)
+            lexical_score = float(syntax_scores[index])
+            if alpha >= 1 and doc.id not in semantic_by_id:
                 continue
-            grouped[doc.parent_id].append((doc, score))
+            if alpha <= 0 and lexical_score <= 0:
+                continue
+            score = alpha * semantic_score + (1 - alpha) * lexical_score
+            if score <= 0:
+                continue
+            grouped[doc.parent_id or doc.id].append((doc, score))
 
         # Build final results (1 per document)
         final_results: list[SearchResult] = []
@@ -202,12 +227,13 @@ class SearchEngine:
             # build snippet (best chunk)
             snippet = best_doc.text
             # term scores
-            row = self.__vectorizer.transform([best_doc.text]).getcol(0)
-            features = self.__vectorizer.get_feature_names_out()
+            row = self.__vectorizer.transform([best_doc.text])
             term_scores = {
-                word: score
-                for word, score in zip(features, row.toarray()[0])
-                if word in query_terms and score > 0
+                word: float(row[0, self.__vectorizer.vocabulary_[word]])
+                for word in query_terms
+                if self.__tfidf_matrix is not None
+                and word in self.__vectorizer.vocabulary_
+                and row[0, self.__vectorizer.vocabulary_[word]] > 0
             }
 
             final_results.append(
@@ -222,7 +248,7 @@ class SearchEngine:
             )
 
         final_results.sort(key=lambda x: x.score, reverse=True)
-        return final_results
+        return final_results[:semantic_limit]
 
 
 if __name__ == "__main__":

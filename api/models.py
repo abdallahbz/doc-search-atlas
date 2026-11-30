@@ -9,6 +9,7 @@ class Document:
     text: str
     url: Optional[str] = None
     parent_id: Optional[str] = None
+    chunk_index: Optional[int] = None
 
 class SearchResult(BaseModel):
     doc_id: str

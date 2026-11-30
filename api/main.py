@@ -43,6 +43,13 @@ app.mount("/uploads", StaticFiles(directory=UPLOAD_DIR), name="uploads")
 engine = SearchEngine("doc_search")
 
 
+def index_document(document: Document) -> int:
+    try:
+        return engine.insert_data(document)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
+
 def google_search(query: str) -> list[dict[str, str]]:
     payload = {"q": query}
     response = requests.post(SERPER_ENDPOINT, headers=SERPER_HEADERS, json=payload)
@@ -70,12 +77,13 @@ def scrape_url(url: str) -> tuple[Optional[str], str]:
 
 
 def extract_from_bytes(filename: str, content: bytes):
-    if filename.endswith(".docx"):
+    extension = os.path.splitext(filename)[1].lower()
+    if extension == ".docx":
         doc = DocxDocument(BytesIO(content))
         text = "\n".join([p.text for p in doc.paragraphs])
         title = doc.paragraphs[0].text if doc.paragraphs else filename
 
-    elif filename.endswith(".pdf"):
+    elif extension == ".pdf":
         pdf = fitz.open(stream=content, filetype="pdf")
         text = ""
         for page in pdf:
@@ -83,6 +91,11 @@ def extract_from_bytes(filename: str, content: bytes):
         title = filename
     else:
         raise ValueError("Unsupported file type")
+
+    if not text.strip():
+        raise ValueError(
+            "No text could be extracted from this file. Scanned PDFs need OCR before indexing."
+        )
 
     return title, text
 
@@ -121,9 +134,14 @@ def scrape(payload: IngestRequest) -> dict[str, str]:
         text=text,
         url=str(payload.url) if payload.url else None,
     )
-    engine.insert_data(document)
+    indexed_chunks = index_document(document)
 
-    return {"status": "success", "doc_id": document.id, "title": document.title}
+    return {
+        "status": "success",
+        "doc_id": document.id,
+        "title": document.title,
+        "indexed_chunks": indexed_chunks,
+    }
 
 
 @app.post("/search-and-index")
@@ -143,7 +161,7 @@ def search_and_index(payload: GoogleQueryRequest):
                 url=result["link"],
                 text=text,
             )
-            engine.insert_data(doc)
+            index_document(doc)
             n += 1
 
         return {"status": "success", "nb_docs_added": n}
@@ -161,14 +179,9 @@ os.makedirs(UPLOAD_DIR, exist_ok=True)
 async def upload_file(file: UploadFile = File(...)):
     try:
         content = await file.read()
-        file_name = str(file.filename)
+        file_name = os.path.basename(file.filename or "upload")
         # Extract
         title, text = extract_from_bytes(file_name, content)
-
-        # Save file
-        file_path = os.path.join(UPLOAD_DIR, file_name)
-        with open(file_path, "wb") as f:
-            f.write(content)
 
         # Create document
         doc = Document(
@@ -178,11 +191,25 @@ async def upload_file(file: UploadFile = File(...)):
             url=f"http://127.0.0.1:8000/uploads/{file_name}",
         )
 
-        engine.insert_data(doc)
+        indexed_chunks = index_document(doc)
 
-        return {"status": "success", "filename": file.filename, "path": doc.url}
+        # Preserve the original file after its extracted text is indexed.
+        file_path = os.path.join(UPLOAD_DIR, file_name)
+        with open(file_path, "wb") as f:
+            f.write(content)
 
-    except (OSError, ValueError, fitz.FileDataError) as e:
+        return {
+            "status": "success",
+            "filename": file.filename,
+            "path": doc.url,
+            "indexed_chunks": indexed_chunks,
+        }
+
+    except HTTPException:
+        raise
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    except (OSError, fitz.FileDataError) as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 
@@ -194,15 +221,20 @@ def clear_data():
 
 @app.post("/ingest/text")
 def add_text(payload: TextUpload):
+    doc_id = str(uuid.uuid4())
     document = Document(
-        id=str(uuid.uuid4()),
+        id=doc_id,
         title=payload.title,
         text=payload.content,
-        parent_id=str(uuid.uuid4()),
+        parent_id=doc_id,
     )
-    engine.insert_data(document)
+    indexed_chunks = index_document(document)
 
-    return {"status": "success", "doc_id": document.id}
+    return {
+        "status": "success",
+        "doc_id": document.id,
+        "indexed_chunks": indexed_chunks,
+    }
 
 
 @app.post("/ingest/url")
@@ -212,30 +244,46 @@ def add_from_url(payload: URLIngestRequest):
     if not title:
         title = text[:20]
     document = Document(id=str(uuid.uuid4()), title=title, text=text, url=url)
-    engine.insert_data(document)
-    return {"status": "success", "doc_id": document.id}
+    indexed_chunks = index_document(document)
+    return {
+        "status": "success",
+        "doc_id": document.id,
+        "indexed_chunks": indexed_chunks,
+    }
 
 
 @app.get("/data")
 def get_data():
     docs = defaultdict(
-        lambda: {"id": None, "title": None, "url": None, "text_parts": []}
+        lambda: {"id": None, "title": None, "url": None, "chunks": []}
     )
     for item in engine.data:
-        doc_id = item.parent_id
-        docs[doc_id]["id"] = item.id
+        doc_id = item.parent_id or item.id
+        docs[doc_id]["id"] = doc_id
         docs[doc_id]["title"] = item.title
         docs[doc_id]["url"] = item.url
-        docs[doc_id]["text_parts"].append(item.text)
+        docs[doc_id]["chunks"].append(
+            (item.chunk_index, item.text)
+        )
 
     result = []
     for doc in docs.values():
+        chunks = sorted(
+            doc["chunks"],
+            key=lambda chunk: chunk[0] if chunk[0] is not None else 0,
+        )
+        text_parts = []
+        for chunk_index, chunk_text in chunks:
+            words = chunk_text.split()
+            if chunk_index and text_parts:
+                words = words[50:]
+            text_parts.extend(words)
         result.append(
             {
                 "id": doc["id"],
                 "title": doc["title"],
                 "url": doc["url"],
-                "text": " ".join(doc["text_parts"]),
+                "text": " ".join(text_parts),
             }
         )
 

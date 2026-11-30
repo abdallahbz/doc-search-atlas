@@ -59,11 +59,11 @@ function getTermScores(record: Record<string, unknown>) {
 function normalizeSearchResult(item: unknown, index: number): SearchResult {
   const record = pickObject(item);
   const snippetSource =
-    getString(record, 'snippet', 'content', 'text', 'body', 'preview') ||
+    getString(record, 'snippet', 'header', 'content', 'text', 'body', 'preview') ||
     truncateWords(getString(record, 'document', 'page_content'), 20);
 
   return {
-    id: getString(record, 'id', '_id') || `result-${index}`,
+    id: getString(record, 'id', 'doc_id', '_id') || `result-${index}`,
     title: getString(record, 'title', 'name') || `Result ${index + 1}`,
     snippet: truncateWords(snippetSource || 'No preview available.', 20),
     url: getString(record, 'url', 'source', 'path'),
