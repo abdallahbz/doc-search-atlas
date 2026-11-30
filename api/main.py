@@ -1,29 +1,34 @@
-from fastapi import FastAPI, HTTPException, UploadFile, File
-from fastapi.middleware.cors import CORSMiddleware
-from search_engine import SearchEngine, SearchResult
+import os
+import uuid
+from collections import defaultdict
+from dataclasses import replace
+from io import BytesIO
 from typing import Optional
+
+import fitz
 import requests
 import trafilatura
-from models import SearchQuery, IngestRequest, Document, GoogleQueryRequest, TextUpload, URLIngestRequest
-import uuid
-import os
-import fitz
 from docx import Document as DocxDocument
-from io import BytesIO
 from dotenv import load_dotenv
-from dataclasses import replace
+from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from collections import defaultdict
-
+from models import (
+    Document,
+    GoogleQueryRequest,
+    IngestRequest,
+    SearchQuery,
+    TextUpload,
+    URLIngestRequest,
+)
+from search_engine import SearchEngine, SearchResult
 
 load_dotenv()
 SERPER_ENDPOINT = "https://google.serper.dev/search"
 X_API_KEY = os.environ.get("X_API_KEY")
-SERPER_HEADERS = {
-        'X-API-KEY': X_API_KEY,
-        'Content-Type': 'application/json'
-}
-
+SERPER_HEADERS = {"X-API-KEY": X_API_KEY, "Content-Type": "application/json"}
+UPLOAD_DIR = "uploads"
+os.makedirs(UPLOAD_DIR, exist_ok=True)
 
 app = FastAPI()
 app.add_middleware(
@@ -33,23 +38,21 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-app.mount("/uploads", StaticFiles(directory="uploads"), name="uploads")
+app.mount("/uploads", StaticFiles(directory=UPLOAD_DIR), name="uploads")
 
 engine = SearchEngine("doc_search")
 
+
 def google_search(query: str) -> list[dict[str, str]]:
-    payload = { "q": query }
+    payload = {"q": query}
     response = requests.post(SERPER_ENDPOINT, headers=SERPER_HEADERS, json=payload)
     response.raise_for_status()
     return response.json().get("organic")
 
+
 def scrape_url(url: str) -> tuple[Optional[str], str]:
     try:
-        response = requests.get(
-                url,
-                timeout=10,
-                headers={"User-Agent": "Mozilla/5.0"}
-            )
+        response = requests.get(url, timeout=10, headers={"User-Agent": "Mozilla/5.0"})
 
         response.raise_for_status()
         html = response.text
@@ -57,18 +60,15 @@ def scrape_url(url: str) -> tuple[Optional[str], str]:
         title = trafilatura.extract_metadata(html).title
         if not text:
             raise HTTPException(
-                status_code=400,
-                detail=f"Could not extract text from URL '{url}'"
+                status_code=400, detail=f"Could not extract text from URL '{url}'"
             )
-        
+
         return title, text
 
     except requests.RequestException as e:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Failed to fetch URL: {str(e)}"
-        )
-    
+        raise HTTPException(status_code=400, detail=f"Failed to fetch URL: {str(e)}")
+
+
 def extract_from_bytes(filename: str, content: bytes):
     if filename.endswith(".docx"):
         doc = DocxDocument(BytesIO(content))
@@ -92,19 +92,16 @@ def read_root():
     return {"Hello": "World"}
 
 
-
 @app.post("/search")
 def search(payload: SearchQuery) -> list[SearchResult]:
     results = engine.search(payload.query, payload.alpha, payload.limit)
     return results
 
+
 def scrape(payload: IngestRequest) -> dict[str, str]:
     if not payload.url and not payload.text:
-        raise HTTPException(
-            status_code=400,
-            detail="Provide either 'url' or 'text'"
-        )
-    
+        raise HTTPException(status_code=400, detail="Provide either 'url' or 'text'")
+
     title = payload.title
     text = payload.text
     if payload.url:
@@ -112,28 +109,22 @@ def scrape(payload: IngestRequest) -> dict[str, str]:
         if extracted_title:
             title = extracted_title
     else:
-        text = text.strip() #type:ignore
+        text = text.strip()  # type:ignore
         if not text:
-            raise HTTPException(
-                status_code=400,
-                detail="Text cannot be empty"
-            )
+            raise HTTPException(status_code=400, detail="Text cannot be empty")
         if not title:
             title = text[:20] + "..."
 
     document = Document(
-        id = str(uuid.uuid4()),
-        title= title, #type:ignore
-        text= text,
-        url= str(payload.url) if payload.url else None
+        id=str(uuid.uuid4()),
+        title=title,  # type:ignore
+        text=text,
+        url=str(payload.url) if payload.url else None,
     )
     engine.insert_data(document)
 
-    return {
-        "status": "success",
-        "doc_id": document.id,
-        "title" : document.title
-    }
+    return {"status": "success", "doc_id": document.id, "title": document.title}
+
 
 @app.post("/search-and-index")
 def search_and_index(payload: GoogleQueryRequest):
@@ -143,29 +134,28 @@ def search_and_index(payload: GoogleQueryRequest):
         for result in results:
             try:
                 _, text = scrape_url(result["link"])
-            except Exception as e:
-                print(str(e))
+            except HTTPException as e:
+                print(str(e.detail))
                 continue
             doc = Document(
-                id = str(uuid.uuid4()),
+                id=str(uuid.uuid4()),
                 title=result["title"],
                 url=result["link"],
-                text=text
+                text=text,
             )
             engine.insert_data(doc)
             n += 1
 
-        return {
-            "status": "success",
-            "nb_docs_added": n
-        }
+        return {"status": "success", "nb_docs_added": n}
 
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+    except (requests.RequestException, HTTPException, ValueError, KeyError) as e:
+        detail = e.detail if isinstance(e, HTTPException) else str(e)
+        raise HTTPException(status_code=400, detail=detail)
 
 
 UPLOAD_DIR = "uploads"
 os.makedirs(UPLOAD_DIR, exist_ok=True)
+
 
 @app.post("/upload")
 async def upload_file(file: UploadFile = File(...)):
@@ -185,39 +175,35 @@ async def upload_file(file: UploadFile = File(...)):
             id=str(uuid.uuid4()),
             title=title,
             text=text,
-            url=f'http://127.0.0.1:8000/uploads/{file_name}'
+            url=f"http://127.0.0.1:8000/uploads/{file_name}",
         )
 
         engine.insert_data(doc)
 
-        return {
-            "status": "success",
-            "filename": file.filename,
-            "path": doc.url
-        }
+        return {"status": "success", "filename": file.filename, "path": doc.url}
 
-    except Exception as e:
+    except (OSError, ValueError, fitz.FileDataError) as e:
         raise HTTPException(status_code=500, detail=str(e))
-    
+
+
 @app.get("/clear")
 def clear_data():
     engine.clear_collection()
     return {"status": "success"}
 
+
 @app.post("/ingest/text")
 def add_text(payload: TextUpload):
     document = Document(
-        id= str(uuid.uuid4()),
+        id=str(uuid.uuid4()),
         title=payload.title,
         text=payload.content,
-        parent_id=str(uuid.uuid4())
+        parent_id=str(uuid.uuid4()),
     )
     engine.insert_data(document)
 
-    return {
-        "status": "success",
-        "doc_id" : document.id
-    }
+    return {"status": "success", "doc_id": document.id}
+
 
 @app.post("/ingest/url")
 def add_from_url(payload: URLIngestRequest):
@@ -225,26 +211,16 @@ def add_from_url(payload: URLIngestRequest):
     title, text = scrape_url(url)
     if not title:
         title = text[:20]
-    document = Document(
-        id=str(uuid.uuid4()),
-        title=title,
-        text=text,
-        url=url
-    )
+    document = Document(id=str(uuid.uuid4()), title=title, text=text, url=url)
     engine.insert_data(document)
-    return {
-        "status": "success",
-        "doc_id": document.id
-    }
+    return {"status": "success", "doc_id": document.id}
+
 
 @app.get("/data")
 def get_data():
-    docs = defaultdict(lambda: {
-        "id": None,
-        "title": None,
-        "url": None,
-        "text_parts": []
-    })
+    docs = defaultdict(
+        lambda: {"id": None, "title": None, "url": None, "text_parts": []}
+    )
     for item in engine.data:
         doc_id = item.parent_id
         docs[doc_id]["id"] = item.id
@@ -254,22 +230,25 @@ def get_data():
 
     result = []
     for doc in docs.values():
-        result.append({
-            "id": doc["id"],
-            "title": doc["title"],
-            "url": doc["url"],
-            "text": " ".join(doc["text_parts"])
-        })
+        result.append(
+            {
+                "id": doc["id"],
+                "title": doc["title"],
+                "url": doc["url"],
+                "text": " ".join(doc["text_parts"]),
+            }
+        )
 
     return result
+
 
 @app.get("/snippets")
 def get_snippets():
     result = []
     for page in engine.data:
         snippet = " ".join(page.text.split()[:20]) + "..."
-        
+
         new_page = replace(page, text=snippet)
         result.append(new_page)
-    
+
     return result

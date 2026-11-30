@@ -1,15 +1,18 @@
-from qdrant_client.models import VectorParams, Distance, PointStruct
+import json
+import re
+import os
+import unicodedata
+import uuid
+from collections import defaultdict
+
+import numpy as np
+from models import Document, SearchResult
 from qdrant_client import QdrantClient
+from qdrant_client.models import Distance, PointStruct, VectorParams
 from sentence_transformers import SentenceTransformer
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
-import json
-from models import Document, SearchResult
-import uuid
-import numpy as np
-import re
-import unicodedata
-from collections import defaultdict
+
 
 def clean_text(text: str) -> str:
     # Normalize unicode (fix weird encoding)
@@ -22,31 +25,33 @@ def clean_text(text: str) -> str:
     text = re.sub(r"\s+", " ", text)
     return text.strip()
 
+
 def normalize_text(text: str) -> str:
     return text.lower()
+
 
 def chunk_text(text: str, chunk_size=200, overlap=50):
     words = text.split()
     chunks = []
 
     for i in range(0, len(words), chunk_size - overlap):
-        chunk = words[i:i + chunk_size]
+        chunk = words[i : i + chunk_size]
         if chunk:
             chunks.append(" ".join(chunk))
 
     return chunks
 
+
 MIN_SCORE = 0.3
+
 
 class SearchEngine:
     def __init__(self, collection_name: str):
-        self.client = QdrantClient(host="localhost", port=6333)
+        self.client = QdrantClient(url=os.getenv("QDRANT_URL", "http://localhost:6333"))
         self.__collection_name = collection_name
 
         self.__model = SentenceTransformer("all-MiniLM-L6-v2")
         self.__vectorizer = TfidfVectorizer(stop_words="english")
-        self.__data = self.__load_documents()
-        self.__build_tfidf_index()
 
         # Ensure collection exists
         if not self.client.collection_exists(self.__collection_name):
@@ -55,10 +60,13 @@ class SearchEngine:
                 vectors_config=VectorParams(size=384, distance=Distance.COSINE),
             )
 
+        self.__data = self.__load_documents()
+        self.__build_tfidf_index()
+
     @property
     def collection_name(self):
         return self.__collection_name
-    
+
     @property
     def data(self):
         return self.__data
@@ -73,7 +81,7 @@ class SearchEngine:
                 collection_name=self.__collection_name,
                 limit=100,
                 offset=offset,
-                with_payload=True
+                with_payload=True,
             )
 
             for p in points:
@@ -89,18 +97,17 @@ class SearchEngine:
         texts = [doc.text for doc in self.__data]
 
         if texts:
-            self.__tfidf_matrix = self.__vectorizer.fit_transform(texts)
-        else:
-            self.__tfidf_matrix = None
+            self.__vectorizer.fit(texts)
 
     def clear_collection(self):
         if self.client.collection_exists(self.__collection_name):
             self.client.delete_collection(self.__collection_name)
         self.client.create_collection(
-                collection_name=self.__collection_name,
-                vectors_config=VectorParams(size=384, distance=Distance.COSINE),
+            collection_name=self.__collection_name,
+            vectors_config=VectorParams(size=384, distance=Distance.COSINE),
         )
         self.__data = []
+        self.__build_tfidf_index()
 
     def insert_data(self, payload: Document):
         parent_id = payload.id
@@ -120,7 +127,7 @@ class SearchEngine:
                 title=payload.title,
                 text=chunk,
                 url=payload.url,
-                parent_id=parent_id
+                parent_id=parent_id,
             )
 
             self.__data.append(doc)
@@ -129,12 +136,8 @@ class SearchEngine:
                 collection_name=self.__collection_name,
                 wait=True,
                 points=[
-                    PointStruct(
-                        id=chunk_id,
-                        vector=embedding,
-                        payload=doc.__dict__
-                    )
-                ]
+                    PointStruct(id=chunk_id, vector=embedding, payload=doc.__dict__)
+                ],
             )
 
         self.__build_tfidf_index()
@@ -145,39 +148,43 @@ class SearchEngine:
             collection_name=self.__collection_name,
             query=query_vector,
             with_payload=True,
-            limit=limit
+            limit=limit,
         ).points
 
         return [
             {
                 "score": r.score,
-                "document": Document(**r.payload) #type:ignore
+                "document": Document(**r.payload),  # type:ignore
             }
             for r in results
         ]
 
     # Hybrid search
-    def search(self, query: str, alpha: float = 0.7, semantic_limit: int = 10) -> list[SearchResult]:
-        #Semantic search (Qdrant)
+    def search(
+        self, query: str, alpha: float = 0.7, semantic_limit: int = 10
+    ) -> list[SearchResult]:
+        # Semantic search (Qdrant)
         query_vector = self.__model.encode(query).tolist()
         semantic_results = self.__semantic_search(query_vector, semantic_limit)
 
         if not semantic_results:
             return []
-        #Extract chunk documents
+        # Extract chunk documents
         documents: list[Document] = [r["document"] for r in semantic_results]
 
-        #TF-IDF scoring (on chunks)
+        # TF-IDF scoring (on chunks)
         tfidf_matrix = self.__vectorizer.transform([doc.text for doc in documents])
         query_matrix = self.__vectorizer.transform([query])
 
         syntax_scores = cosine_similarity(query_matrix, tfidf_matrix)[0]
-        semantic_scores = np.array([r["score"] for r in semantic_results], dtype=np.float64)
+        semantic_scores = np.array(
+            [r["score"] for r in semantic_results], dtype=np.float64
+        )
 
-        #Hybrid score
+        # Hybrid score
         total_scores = alpha * semantic_scores + (1 - alpha) * syntax_scores
-        
-        #Group chunks by parent document
+
+        # Group chunks by parent document
         grouped = defaultdict(list)
         for i, doc in enumerate(documents):
             score = float(total_scores[i])
@@ -185,7 +192,7 @@ class SearchEngine:
                 continue
             grouped[doc.parent_id].append((doc, score))
 
-        #Build final results (1 per document)
+        # Build final results (1 per document)
         final_results: list[SearchResult] = []
         analyzer = self.__vectorizer.build_analyzer()
         query_terms = set(analyzer(query))
@@ -194,24 +201,25 @@ class SearchEngine:
             best_doc, best_score = max(group, key=lambda x: x[1])
             # build snippet (best chunk)
             snippet = best_doc.text
-            #term scores
+            # term scores
             row = self.__vectorizer.transform([best_doc.text]).getcol(0)
             features = self.__vectorizer.get_feature_names_out()
             term_scores = {
                 word: score
-                for word, score in zip(features, row)
+                for word, score in zip(features, row.toarray()[0])
                 if word in query_terms and score > 0
             }
 
-            final_results.append(SearchResult(
-                doc_id=parent_id,
-                title=best_doc.title,
-                header=snippet,
-                url=best_doc.url,
-                score=best_score,
-                term_scores=term_scores
-            ))
-
+            final_results.append(
+                SearchResult(
+                    doc_id=parent_id,
+                    title=best_doc.title,
+                    header=snippet,
+                    url=best_doc.url,
+                    score=best_score,
+                    term_scores=term_scores,
+                )
+            )
 
         final_results.sort(key=lambda x: x.score, reverse=True)
         return final_results
@@ -223,4 +231,3 @@ if __name__ == "__main__":
     search_engine = SearchEngine("doc_search")
     result = search_engine.search("what is a random forest")
     titles = [{"title": doc.title, "score": doc.score} for doc in result]
-        
